@@ -1,12 +1,15 @@
 [submodule "src/Nexus"]
 	path = src/Nexus
-	url = https://github.com/RaidcoreGG/RCGG-lib-nexus-api
+	url = https://github.com/RaidcoreGG/Nexus-API
 [submodule "src/imgui"]
 	path = src/imgui
-	url = https://github.com/RaidcoreGG/imgui
+	url = https://github.com/RaidcoreGG/Nexus-imgui18000
 [submodule "src/Mumble"]
 	path = src/Mumble
-	url = https://github.com/RaidcoreGG/RCGG-lib-mumble-api/
+	url = https://github.com/RaidcoreGG/gw2-mumble-cpp
 [submodule "src/ImPos"]
 	path = src/ImPos
-	url = https://github.com/RaidcoreGG/imgui_positioning
+	url = https://github.com/RaidcoreGG/ImPositioning
+[submodule "Scripts"]
+	path = Scripts
+	url = https://github.com/RaidcoreGG/build-scripts

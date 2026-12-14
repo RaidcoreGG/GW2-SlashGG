@@ -1,8 +1,23 @@
-git config --get remote.origin.url >> temp_file.h
-set /p remoteurl=<temp_file.h
-setlocal enabledelayedexpansion
-set "remoteurl=!remoteurl:.git=!"
-set remotemacro=#define REMOTE_URL "%remoteurl:~%"
-echo #pragma once > src/Remote.h
-echo %remotemacro% >> src/Remote.h
-del temp_file.h
+@echo off
+
+IF "%~1"=="" (
+    ECHO Error: Output directory was not specified.
+    ECHO Usage: remote.bat ^<output-directory^>
+    EXIT /B 1
+)
+
+SET "OUT_DIR=%~1"
+if not exist "%OUT_DIR%" mkdir "%OUT_DIR%"
+
+FOR /F "delims=" %%U IN ('git config --get remote.origin.url') DO SET "REMOTE_URL=%%U"
+
+SETLOCAL EnableDelayedExpansion
+
+SET "REMOTE_URL=!REMOTE_URL:.git=!"
+
+(
+    ECHO #pragma once
+    ECHO #define REMOTE_URL "!REMOTE_URL!"
+) > "%OUT_DIR%\Remote.h"
+
+ENDLOCAL

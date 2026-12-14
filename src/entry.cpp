@@ -64,7 +64,7 @@ const char* ConvertToUTF8(const char* multibyteStr)
 	return utf8Str;
 }
 
-bool operator==(const Keybind& lhs, const Keybind& rhs)
+bool operator==(const Keybind_t& lhs, const Keybind_t& rhs)
 {
 	return	lhs.Key == rhs.Key &&
 		lhs.Alt == rhs.Alt &&
@@ -72,14 +72,14 @@ bool operator==(const Keybind& lhs, const Keybind& rhs)
 		lhs.Shift == rhs.Shift;
 }
 
-bool operator!=(const Keybind& lhs, const Keybind& rhs)
+bool operator!=(const Keybind_t& lhs, const Keybind_t& rhs)
 {
 	return	!(lhs == rhs);
 }
 
-std::string KeybindToString(Keybind& keybind, bool padded)
+std::string KeybindToString(Keybind_t& keybind, bool padded)
 {
-	if (keybind == Keybind{}) { return "(null)"; }
+	if (keybind == Keybind_t{}) { return "(null)"; }
 
 	char* buff = new char[100];
 	std::string str;
@@ -182,14 +182,14 @@ LPARAM GetLPARAM(uint32_t key, bool down, bool sys)
 	lp = lp << 16;
 	lp += 1;
 
-	//APIDefs->Log(ELogLevel_TRACE, std::to_string(lp).c_str());
+	//APIDefs->Log(LOGL_TRACE, std::to_string(lp).c_str());
 
 	return lp;
 }
 
-void AddonLoad(AddonAPI* aApi);
+void AddonLoad(AddonAPI_t* aApi);
 void AddonUnload();
-void ProcessKeybind(const char* aIdentifier);
+void ProcessKeybind(const char* aIdentifier, bool aIsRelease);
 void AddonRender();
 void AddonOptions();
 void UpdateGG();
@@ -198,9 +198,9 @@ void LoadSettings(std::filesystem::path aPath);
 void SaveSettings(std::filesystem::path aPath);
 
 HMODULE hSelf;
-AddonDefinition AddonDef{};
-AddonAPI* APIDefs = nullptr;
-NexusLinkData* NexusLink = nullptr;
+AddonDefinition_t AddonDef{};
+AddonAPI_t* APIDefs = nullptr;
+NexusLinkData_t* NexusLink = nullptr;
 Mumble::Data* MumbleLink = nullptr;
 
 std::filesystem::path AddonPath{};
@@ -210,8 +210,8 @@ std::mutex Mutex;
 
 bool IsSlashGGButtonVisible = true;
 bool IsSlashGGButtonHovered = false;
-Texture* Button = nullptr;
-Texture* ButtonHover = nullptr;
+Texture_t* Button = nullptr;
+Texture_t* ButtonHover = nullptr;
 
 // set by the keybind (game's window thread) and the button, sent by UpdateGG (render thread), presses while sending are dropped
 std::atomic<bool> DoGG = false;
@@ -240,7 +240,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 	return TRUE;
 }
 
-extern "C" __declspec(dllexport) AddonDefinition* GetAddonDef()
+extern "C" __declspec(dllexport) AddonDefinition_t* GetAddonDef()
 {
 	AddonDef.Signature = 0x36100171;
 	AddonDef.APIVersion = NEXUS_API_VERSION;
@@ -253,26 +253,26 @@ extern "C" __declspec(dllexport) AddonDefinition* GetAddonDef()
 	AddonDef.Description = "Lets you GG with a button press.";
 	AddonDef.Load = AddonLoad;
 	AddonDef.Unload = AddonUnload;
-	AddonDef.Flags = EAddonFlags_None;
+	AddonDef.Flags = AF_None;
 
 	/* not necessary if hosted on Raidcore, but shown anyway for the example also useful as a backup resource */
-	AddonDef.Provider = EUpdateProvider_GitHub;
+	AddonDef.Provider = UP_GitHub;
 	AddonDef.UpdateLink = REMOTE_URL;
 
 	return &AddonDef;
 }
 
-void AddonLoad(AddonAPI* aApi)
+void AddonLoad(AddonAPI_t* aApi)
 {
 	APIDefs = aApi;
 	ImGui::SetCurrentContext((ImGuiContext*)APIDefs->ImguiContext);
 	ImGui::SetAllocatorFunctions((void* (*)(size_t, void*))APIDefs->ImguiMalloc, (void(*)(void*, void*))APIDefs->ImguiFree); // on imgui 1.80+
 
-	NexusLink = (NexusLinkData*)APIDefs->GetResource("DL_NEXUS_LINK");
-	MumbleLink = (Mumble::Data*)APIDefs->GetResource("DL_MUMBLE_LINK");
+	NexusLink = (NexusLinkData_t*)APIDefs->DataLink_Get("DL_NEXUS_LINK");
+	MumbleLink = (Mumble::Data*)APIDefs->DataLink_Get("DL_MUMBLE_LINK");
 
-	APIDefs->RegisterRender(ERenderType_Render, AddonRender);
-	APIDefs->RegisterRender(ERenderType_OptionsRender, AddonOptions);
+	APIDefs->GUI_Register(RT_Render, AddonRender);
+	APIDefs->GUI_Register(RT_OptionsRender, AddonOptions);
 
 	for (long long i = 0; i < 255; i++)
 	{
@@ -296,24 +296,26 @@ void AddonLoad(AddonAPI* aApi)
 		delete[] buff;
 	}
 
-	APIDefs->RegisterKeybindWithString("KB_SUDOKU", ProcessKeybind, "CTRL+K");
+	APIDefs->InputBinds_RegisterWithString("KB_SUDOKU", ProcessKeybind, "CTRL+K");
 
-	AddonPath = APIDefs->GetAddonDirectory("SlashGG");
-	SettingsPath = APIDefs->GetAddonDirectory("SlashGG/settings.json");
+	AddonPath = APIDefs->Paths_GetAddonDirectory("SlashGG");
+	SettingsPath = APIDefs->Paths_GetAddonDirectory("SlashGG/settings.json");
 	std::filesystem::create_directory(AddonPath);
 	LoadSettings(SettingsPath);
 }
 void AddonUnload()
 {
-	APIDefs->DeregisterRender(AddonOptions);
-	APIDefs->DeregisterRender(AddonRender);
+	APIDefs->GUI_Deregister(AddonOptions);
+	APIDefs->GUI_Deregister(AddonRender);
 
 	MumbleLink = nullptr;
 	NexusLink = nullptr;
 }
 
-void ProcessKeybind(const char* aIdentifier)
+void ProcessKeybind(const char* aIdentifier, bool aIsRelease)
 {
+	if (aIsRelease) { return; }
+
 	if (strcmp(aIdentifier, "KB_SUDOKU") == 0)
 	{
 		DoGG = true;
@@ -334,8 +336,8 @@ void AddonRender()
 	{
 		if (!Button || !ButtonHover)
 		{
-			Button = APIDefs->GetTextureOrCreateFromResource("ICON_SUDOKU", ICON_SUDOKU, hSelf);
-			ButtonHover = APIDefs->GetTextureOrCreateFromResource("ICON_SUDOKU_HOVER", ICON_SUDOKU_HOVER, hSelf);
+			Button = APIDefs->Textures_GetOrCreateFromResource("ICON_SUDOKU", ICON_SUDOKU, hSelf);
+			ButtonHover = APIDefs->Textures_GetOrCreateFromResource("ICON_SUDOKU_HOVER", ICON_SUDOKU_HOVER, hSelf);
 		}
 		else
 		{
@@ -425,7 +427,7 @@ void UpdateGG()
 		}
 		else if (GetTickCount64() >= GGDeadline)
 		{
-			APIDefs->Log(ELogLevel_WARNING, "SlashGG", "/gg was not sent: the chat box did not open.");
+			APIDefs->Log(LOGL_WARNING, "SlashGG", "/gg was not sent: the chat box did not open.");
 		}
 		else
 		{
@@ -454,8 +456,8 @@ void LoadSettings(std::filesystem::path aPath)
 		}
 		catch (json::parse_error& ex)
 		{
-			APIDefs->Log(ELogLevel_WARNING, "Restore Honor", "Settings.json could not be parsed.");
-			APIDefs->Log(ELogLevel_WARNING, "Restore Honor", ex.what());
+			APIDefs->Log(LOGL_WARNING, "Restore Honor", "Settings.json could not be parsed.");
+			APIDefs->Log(LOGL_WARNING, "Restore Honor", ex.what());
 		}
 	}
 	Mutex.unlock();
