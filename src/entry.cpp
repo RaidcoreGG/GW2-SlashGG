@@ -1,3 +1,4 @@
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -191,12 +192,11 @@ void AddonUnload();
 void ProcessKeybind(const char* aIdentifier);
 void AddonRender();
 void AddonOptions();
-void PerformSudoku();
+void UpdateGG();
 
 void LoadSettings(std::filesystem::path aPath);
 void SaveSettings(std::filesystem::path aPath);
 
-HWND Game;
 HMODULE hSelf;
 AddonDefinition AddonDef{};
 AddonAPI* APIDefs = nullptr;
@@ -210,14 +210,23 @@ std::mutex Mutex;
 
 bool IsSlashGGButtonVisible = true;
 bool IsSlashGGButtonHovered = false;
-bool RestoreClipboard = true;
 Texture* Button = nullptr;
 Texture* ButtonHover = nullptr;
 
-std::mutex GGMutex;
-std::thread GGThread;
-bool IsGGThreadRunning = false;
-bool DoGG = false;
+// set by the keybind (game's window thread) and the button, sent by UpdateGG (render thread), presses while sending are dropped
+std::atomic<bool> DoGG = false;
+
+// UpdateGG does one step per frame, the chat box only opens after the game handled the Enter on its window thread
+enum class EGGState
+{
+	Idle,
+	WaitingForChat
+};
+EGGState GGState = EGGState::Idle;
+ULONGLONG GGDeadline = 0;
+
+// mumble only reports the chat box focused a frame or two after the Enter, so this must cover a few frames at low fps
+constexpr ULONGLONG CHAT_FOCUS_TIMEOUT_MS = 1000;
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved)
 {
@@ -293,10 +302,6 @@ void AddonLoad(AddonAPI* aApi)
 	SettingsPath = APIDefs->GetAddonDirectory("SlashGG/settings.json");
 	std::filesystem::create_directory(AddonPath);
 	LoadSettings(SettingsPath);
-
-	IsGGThreadRunning = true;
-	GGThread = std::thread(PerformSudoku);
-	GGThread.detach();
 }
 void AddonUnload()
 {
@@ -305,11 +310,6 @@ void AddonUnload()
 
 	MumbleLink = nullptr;
 	NexusLink = nullptr;
-
-	// this ends the thread, I'm too lazy to implement proper logic right now
-	IsGGThreadRunning = false;
-	DoGG = true;
-	std::lock_guard<std::mutex> lock(GGMutex);
 }
 
 void ProcessKeybind(const char* aIdentifier)
@@ -323,6 +323,8 @@ void ProcessKeybind(const char* aIdentifier)
 
 void AddonRender()
 {
+	UpdateGG(); // before the button checks, the keybind also works with the button hidden
+
 	if (!NexusLink || !NexusLink->IsGameplay || !MumbleLink || MumbleLink->Context.IsMapOpen || !IsSlashGGButtonVisible || (MumbleLink->Context.MapType != Mumble::EMapType::Instance))
 	{
 		return;
@@ -363,180 +365,75 @@ void AddonOptions()
 		SaveSettings(SettingsPath);
 	}
 
-	if (ImGui::Checkbox("Restore Clipboard##BTN_SUDOKU_RESTORE", &RestoreClipboard))
-	{
-		SaveSettings(SettingsPath);
-	}
-	if (ImGui::IsItemHovered())
-	{
-		ImGui::BeginTooltip();
-		ImGui::Text("Resets the clipboard to its previous content after pasting /gg.");
-		ImGui::EndTooltip();
-	}
-
 	ImGui::Text("The GG button will only show in instances e.g. Fractals, Raids, Strikes.");
 	ImGui::Text("You can right-click the GG button to edit its position.");
 }
 
-void PerformSudoku()
+void SendKey(WORD aVk, bool aDown)
 {
-	std::lock_guard<std::mutex> lock(GGMutex);
-	for (;;)
+	INPUT input{};
+	input.type = INPUT_KEYBOARD;
+	input.ki.wScan = MapVirtualKey(aVk, MAPVK_VK_TO_VSC);
+	input.ki.wVk = aVk;
+	input.ki.dwFlags = aDown ? 0 : KEYEVENTF_KEYUP;
+	SendInput(1, &input, sizeof(INPUT));
+}
+
+void StrokeKey(WORD aVk)
+{
+	SendKey(aVk, true);
+	SendKey(aVk, false);
+}
+
+void TypeText(const wchar_t* aText)
+{
+	for (const wchar_t* c = aText; *c; c++)
 	{
-		while (!DoGG)
+		INPUT input[2] = {};
+		input[0].type = INPUT_KEYBOARD;
+		input[0].ki.wScan = *c;
+		input[0].ki.dwFlags = KEYEVENTF_UNICODE;
+		input[1] = input[0];
+		input[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+		SendInput(ARRAYSIZE(input), input, sizeof(INPUT));
+	}
+}
+
+void UpdateGG()
+{
+	if (!MumbleLink) { return; }
+
+	switch (GGState)
+	{
+	case EGGState::Idle:
+		if (!DoGG) { return; }
+		if (MumbleLink->Context.IsTextboxFocused || MumbleLink->Context.MapType != Mumble::EMapType::Instance)
 		{
-			Sleep(1);
+			DoGG = false;
+			return;
 		}
+		StrokeKey(VK_RETURN);
+		GGDeadline = GetTickCount64() + CHAT_FOCUS_TIMEOUT_MS;
+		GGState = EGGState::WaitingForChat;
+		return;
 
-		if (!IsGGThreadRunning)
+	case EGGState::WaitingForChat:
+		if (MumbleLink->Context.IsTextboxFocused)
 		{
-			break;
+			TypeText(L"/gg");
+			StrokeKey(VK_RETURN);
 		}
-
-		if (!MumbleLink->Context.IsTextboxFocused && MumbleLink->Context.MapType == Mumble::EMapType::Instance)
+		else if (GetTickCount64() >= GGDeadline)
 		{
-			std::string cbPrevious;
-			size_t lenPrevious = 0;
-			char source[4] = "/gg";
-			HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, 4);
-			if (hMem)
-			{
-				LPVOID memLock = GlobalLock(hMem);
-				if (memLock)
-				{
-					memcpy(memLock, source, 4);
-					GlobalUnlock(hMem);
-					if (OpenClipboard(Game))
-					{
-						HANDLE cbHandleOld = GetClipboardData(CF_TEXT);
-						if (cbHandleOld)
-						{
-							LPVOID memLockOld = GlobalLock(cbHandleOld);
-							if (memLockOld)
-							{
-								cbPrevious = (char*)memLockOld;
-								lenPrevious = cbPrevious.size() + 1;
-								GlobalUnlock(cbHandleOld);
-							}
-						}
-						EmptyClipboard();
-						SetClipboardData(CF_TEXT, hMem);
-						CloseClipboard();
-					}
-				}
-			}
-
-			INPUT retPress[1] = {};
-			INPUT retRelease[1] = {};
-
-			retPress[0].type = INPUT_KEYBOARD;
-			retPress[0].ki.wScan = MapVirtualKey(VK_RETURN, MAPVK_VK_TO_VSC);
-			retPress[0].ki.wVk = VK_RETURN;
-
-			retRelease[0].type = INPUT_KEYBOARD;
-			retRelease[0].ki.wScan = MapVirtualKey(VK_RETURN, MAPVK_VK_TO_VSC);
-			retRelease[0].ki.wVk = VK_RETURN;
-			retRelease[0].ki.dwFlags = KEYEVENTF_KEYUP;
-
-			INPUT lctrlPress[1] = {};
-			INPUT lctrlRelease[1] = {};
-
-			lctrlPress[0].type = INPUT_KEYBOARD;
-			lctrlPress[0].ki.wScan = MapVirtualKey(VK_LCONTROL, MAPVK_VK_TO_VSC);
-			lctrlPress[0].ki.wVk = VK_LCONTROL;
-
-			lctrlRelease[0].type = INPUT_KEYBOARD;
-			lctrlRelease[0].ki.wScan = MapVirtualKey(VK_LCONTROL, MAPVK_VK_TO_VSC);
-			lctrlRelease[0].ki.wVk = VK_LCONTROL;
-			lctrlRelease[0].ki.dwFlags = KEYEVENTF_KEYUP;
-
-			INPUT vPress[1] = {};
-			INPUT vRelease[1] = {};
-
-			vPress[0].type = INPUT_KEYBOARD;
-			vPress[0].ki.wScan = MapVirtualKey('V', MAPVK_VK_TO_VSC);
-			vPress[0].ki.wVk = 'V';
-
-			vRelease[0].type = INPUT_KEYBOARD;
-			vRelease[0].ki.wScan = MapVirtualKey('V', MAPVK_VK_TO_VSC);
-			vRelease[0].ki.wVk = 'V';
-			vRelease[0].ki.dwFlags = KEYEVENTF_KEYUP;
-
-			/* return stroke  */
-			SendInput(ARRAYSIZE(retPress), retPress, sizeof(INPUT));
-			SendInput(ARRAYSIZE(retRelease), retRelease, sizeof(INPUT));
-
-			int wait = 0;
-			while (!MumbleLink->Context.IsTextboxFocused)
-			{
-				Sleep(1);
-				wait++;
-
-				if (wait >= 50)
-				{
-					break;
-				}
-			}
-
-			/* continue loop */
-			if (wait < 50)
-			{
-				/* lctrl press */
-				SendInput(ARRAYSIZE(lctrlPress), lctrlPress, sizeof(INPUT));
-
-				/* v stroke */
-				SendInput(ARRAYSIZE(vPress), vPress, sizeof(INPUT));
-				SendInput(ARRAYSIZE(vRelease), vRelease, sizeof(INPUT));
-
-				Sleep(50);
-
-				/* lctrl release */
-				SendInput(ARRAYSIZE(lctrlRelease), lctrlRelease, sizeof(INPUT));
-
-				/* return stroke  */
-				SendInput(ARRAYSIZE(retPress), retPress, sizeof(INPUT));
-				SendInput(ARRAYSIZE(retRelease), retRelease, sizeof(INPUT));
-			}
-
-			if (RestoreClipboard)
-			{
-				wait = 0; /* wait for x ms */
-				int delay = 50; /* wait at least 50 ms initially. */
-				do
-				{
-					Sleep(delay);
-					delay = 1;
-					wait++;
-
-					if (wait >= 250)
-					{
-						break;
-					}
-				} while (MumbleLink->Context.IsTextboxFocused);
-
-				if (!cbPrevious.empty())
-				{
-					HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, lenPrevious);
-					if (hMem)
-					{
-						LPVOID memLock = GlobalLock(hMem);
-						if (memLock)
-						{
-							memcpy(memLock, cbPrevious.c_str(), lenPrevious - 1);
-							GlobalUnlock(hMem);
-							if (OpenClipboard(Game))
-							{
-								EmptyClipboard();
-								SetClipboardData(CF_TEXT, hMem);
-								CloseClipboard();
-							}
-						}
-					}
-				}
-			}
+			APIDefs->Log(ELogLevel_WARNING, "SlashGG", "/gg was not sent: the chat box did not open.");
 		}
-
+		else
+		{
+			return;
+		}
+		GGState = EGGState::Idle;
 		DoGG = false;
+		return;
 	}
 }
 
@@ -566,13 +463,11 @@ void LoadSettings(std::filesystem::path aPath)
 	if (!Settings.is_null())
 	{
 		if (!Settings["IsVisible"].is_null()) { Settings["IsVisible"].get_to(IsSlashGGButtonVisible); }
-		if (!Settings["RestoreClipboard"].is_null()) { Settings["RestoreClipboard"].get_to(RestoreClipboard); }
 	}
 }
 void SaveSettings(std::filesystem::path aPath)
 {
 	Settings["IsVisible"] = IsSlashGGButtonVisible;
-	Settings["RestoreClipboard"] = RestoreClipboard;
 
 	Mutex.lock();
 	{
